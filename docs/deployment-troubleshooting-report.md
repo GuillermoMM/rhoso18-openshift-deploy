@@ -503,3 +503,175 @@ telemetry`, ending with `Ready=True, "Setup complete"` on both the
    class`, stray Unicode callout digits in IP annotations, duplicated
    static IPs across masters) that all had to be identified and corrected
    against the real hardware and cluster.
+
+## 7. Changes after the initial Ceph deployment
+
+This addendum records the subsequent work to connect the Ceph cluster to
+RHOSO, configure the first compute to store instance disks in Ceph, and
+begin adding a second compute. It supersedes any earlier statement in this
+report that Nova still lacked Ceph configuration. The second compute was
+not successfully deployed; its final observed state and blocker are
+listed at the end of this section.
+
+### 7.1 Connecting Cinder to the existing Ceph cluster
+
+Before the change, Cinder had its API and scheduler running but
+`cinderVolumes.volume1.replicas` was `0`. There was no Cinder volume
+backend. Ceph already had a `volumes` RBD pool, but the control plane had
+not been given Ceph client credentials or a Cinder backend definition.
+
+The following changes were made:
+
+1. Created CephX client `client.openstack`, granting the RBD monitor
+  profile and OSD/MGR access to the `volumes` pool only. The key was
+  exported on the Ceph host, with file permissions restricted to root.
+2. Created the Kubernetes Secret `ceph-conf-files` in namespace
+  `openstack`. It contains `ceph.conf` and
+  `ceph.client.openstack.keyring`; the key itself is not in this report
+  or the repository.
+3. Added a Cinder `extraMounts` entry that mounts this Secret at
+  `/etc/ceph` only in `CinderVolume` pods. The mount is read-only.
+4. Configured the `volume1` Cinder backend with
+  `cinder.volume.drivers.rbd.RBDDriver`, pool `volumes`, client
+  `openstack`, the mounted Ceph config path, and the cluster FSID as
+  `rbd_secret_uuid`.
+5. Enabled one `cinder-volume` replica. The operator created
+  `cinder-volume-volume1-0`, mounted both Ceph files, and registered
+  `cinder-volume-volume1-0@ceph` as enabled/up.
+6. Created the public Cinder volume type `ceph`, mapped to
+  `volume_backend_name=ceph`.
+
+The normal `openstack volume create` smoke test stopped before reaching
+Cinder: the CLI attempted Glance endpoint discovery, while Glance had no
+API replicas. To isolate Cinder, a temporary 1 GiB volume was created
+through the authenticated internal Cinder API. Its matching
+`volume-<UUID>` image appeared in Ceph RBD, and Cinder reported the volume
+`available`. The temporary volume was deleted and its RBD image was
+confirmed removed. Glance and Swift storage were not migrated to Ceph.
+
+### 7.2 Making the Ceph MON reachable from storage-network pods
+
+The first Ceph reachability test from a pod attached to the `storage`
+network (`172.18.0.0/24`) timed out connecting to MON port TCP 3300.
+Ceph itself was listening on `172.18.0.100:3300/6789`, but the compute
+host's RHOSO-managed nftables `EDPM_INPUT` chain had a drop policy and
+contained no Ceph rules. `firewalld` being inactive did not remove the
+EDPM nftables policy.
+
+Rather than hand-edit nftables rules that Ansible could overwrite, the
+installed `ceph-hci-pre` service was used. The NodeSet now includes
+`ceph-hci-pre` after `install-os` and before `configure-os`, with:
+
+```yaml
+edpm_ceph_hci_pre_storage_ranges:
+  - 172.18.0.0/24
+edpm_ceph_hci_pre_enabled_services:
+  - ceph_mon
+  - ceph_mgr
+  - ceph_osd
+```
+
+A scoped `OpenStackDataPlaneDeployment` first ran `ceph-hci-pre` and
+`run-os`; this wrote the firewall YAML but did not yet load the rules. A
+second scoped deployment ran `configure-os` and `run-os`, which rendered
+and activated the rules. The active `EDPM_INPUT` chain then contained
+MON ports 3300/6789 and OSD/MGR ports 6800-7300, restricted to
+`172.18.0.0/24`. A pod with the same storage NAD subsequently connected
+to the Ceph MON successfully. These targeted deployments completed
+without re-running the original compute.
+
+### 7.3 Connecting the first compute to Ceph-backed instance storage
+
+Ceph was already configured for Cinder volumes, but Nova still used
+local `qcow2` instance disks. The installed default `nova`
+`OpenStackDataPlaneService` already reads an optional ConfigMap named
+`nova-extra-config`, so a custom replacement service was not needed.
+
+1. Created and initialized a `vms` RBD pool on the original Ceph OSD,
+  using `size=1` and `min_size=1` to match this single-OSD lab cluster.
+2. Extended `client.openstack` permissions to the `vms` pool while
+  preserving its existing access to `volumes`. The existing
+  `ceph-conf-files` Secret remains the source of the Ceph config and
+  keyring.
+3. Added the Ceph Secret to the NodeSet `extraMounts` and inserted the
+  `ceph-client` service before OVN/libvirt/Nova. A scoped deployment ran
+  only `ceph-client`; it copied the client files to the EDPM host.
+4. Re-ran only the `libvirt` service. Its installed Ansible role found
+  the Ceph config/keyring, defined the libvirt secret using the Ceph
+  FSID, and copied the config to `/etc/ceph`. The libvirt secret was
+  checked against the Ceph keyring without displaying the key.
+5. Created `nova-extra-config` with a `03-ceph-nova.conf` override:
+  `images_type=rbd`, `images_rbd_pool=vms`, the Ceph config path, user
+  `openstack`, and the Ceph FSID as `rbd_secret_uuid`. It also reserves
+  8192 MiB of host RAM for the collocated Ceph services.
+6. Re-ran only the built-in `nova` service. Nova remained registered and
+  up; Placement later reported `reserved_mb=8192`.
+7. Verified that the running `nova_compute` container could list and
+  create an RBD image in `vms`. The temporary 8 MiB smoke-test image was
+  deleted afterward.
+
+At that point no OpenStack servers existed, so no existing VM disks
+needed migration. This config changes the backing store for new local
+instance disks; it does not by itself prove a full VM boot, Glance boot,
+or Cinder-volume attach workflow. Glance still has zero API replicas and
+was not switched to Ceph.
+
+### 7.4 Adding the second compute: changes made
+
+The requested second host was `100.96.39.19`, named
+`openstack-compute-1`. The live `OpenStackDataPlaneNodeSet` was extended
+with `edpm-compute-1` and these reserved IPs:
+
+| Network | Address | VLAN |
+|---|---:|---:|
+| ctlplane | `192.168.122.101/24` | untagged |
+| internalapi | `172.17.0.101/24` | 20 |
+| storage | `172.18.0.101/24` | 21 |
+| tenant | `172.19.0.101/24` | 22 |
+
+The host's Ansible target is `192.168.122.101`, with `root` as the SSH
+user; `defaultRoute` is false so its management default route remains on
+`eno1`. The shared NodeSet templates supply the `eno2` OVS bridge/VLAN
+layout, Ceph client mount, and Ceph firewall rules. All four IP
+reservations reconciled Ready. Before the installation failure, the
+operator's `redhat` service was run with `ansibleLimit: edpm-compute-1`;
+it pinned `rhc_release` to 9.4 and enabled the entitled EUS, Fast
+Datapath, Ceph-tools, and RHOSO-tools repositories.
+
+The first inspection of this host found RHEL 9.8 packages mixed with an
+older 9.4 running kernel and mismatched NetworkManager client/daemon
+versions. Repository registration pinned the release to 9.4. A package
+update installed kernel `5.14.0-427.127.1.el9_4`, followed by a reboot.
+The node was not added to the existing Ceph cluster during this work.
+
+### 7.5 Second-compute deployment failure and current limitation
+
+A deployment limited to `edpm-compute-1` completed `download-cache` but
+failed during `bootstrap`, at the task `Disable KSM services`:
+
+```text
+Could not find the requested service ksm.service: host
+Could not find the requested service ksmtuned.service: host
+```
+
+This showed the newly provisioned operating system did not have the
+`ksmtuned` package/services expected by the EDPM kernel role. No later
+network, Ceph-client, libvirt, or Nova service for this second host was
+confirmed successful.
+
+At the latest read-only follow-up on **2026-11-26**, SSH to
+`100.96.39.19` reported Debian GNU/Linux 13, kernel
+`6.12.57+deb13-amd64`, no `eno1`/`eno2` devices, and no RHEL tools such
+as `subscription-manager` or `getenforce`. This differs from the earlier
+RHEL 9.4 inspection and means the host is not currently in a valid RHOSO
+compute state. The NodeSet IP reservations and the first compute remain
+intact, but the second compute is **not deployed**. No disk from this
+host has been added as a Ceph OSD, and Ceph still has exactly one OSD on
+`openshift-master-0`.
+
+The next step is to re-provision `100.96.39.19` with a supported RHEL
+9.4 image, verify its physical NIC names and free disk identities after
+that install, confirm `ksmtuned` is available/enabled, and only then
+rerun the second-node deployment. Do not select or wipe a disk based on
+its old `/dev/sdX` name; re-identify it by WWN after reimaging. Until
+then, Ceph's `volumes` and `vms` pools remain size 1 with no redundancy.
